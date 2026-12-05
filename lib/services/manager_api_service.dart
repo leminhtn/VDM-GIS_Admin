@@ -227,6 +227,21 @@ class ManagerApiService {
       }
     }
 
+    // Tự động dọn dẹp thiết bị và cán bộ trùng mã cài đặt / mã kích hoạt sau khi đã cấp quyền
+    final dedup = deduplicateBundleData(usersList, devicesList);
+    if (dedup.duplicateDeviceKeys.isNotEmpty || dedup.duplicateUserKeys.isNotEmpty) {
+      await Future.wait([
+        ...dedup.duplicateDeviceKeys.map(deleteDevice),
+        ...dedup.duplicateUserKeys.map(deleteUser),
+      ]);
+      if (dedup.duplicateUserKeys.isNotEmpty && usersBody.isNotEmpty) {
+        usersBody = _removeKeysFromJsonMap(usersBody, dedup.duplicateUserKeys.toSet());
+      }
+      if (dedup.duplicateDeviceKeys.isNotEmpty && devicesBody.isNotEmpty) {
+        devicesBody = _removeKeysFromJsonMap(devicesBody, dedup.duplicateDeviceKeys.toSet());
+      }
+    }
+
     final bundle = ManagerDataBundle(
       users: usersList,
       devices: devicesList,
@@ -420,8 +435,167 @@ class ManagerApiService {
     }
   }
 
+  static String _normalizeCode(String code) => code.trim().toUpperCase();
+
+  static bool _isValidCode(String code) {
+    final norm = _normalizeCode(code);
+    return norm.isNotEmpty && norm != '--';
+  }
+
+  static bool isDefaultOfficerName(String name) {
+    final norm = name.trim().toLowerCase();
+    return norm.isEmpty ||
+        norm == '--' ||
+        norm == 'cán bộ thực địa' ||
+        norm == 'chưa cập nhật';
+  }
+
+  static InstalledDeviceItem selectPrimaryDevice(
+    List<InstalledDeviceItem> group, {
+    String? preferredKey,
+  }) {
+    if (preferredKey != null) {
+      for (final d in group) {
+        if (d.key == preferredKey) return d;
+      }
+    }
+    final sorted = List<InstalledDeviceItem>.from(group)
+      ..sort((a, b) {
+        final aNamed = !isDefaultOfficerName(a.hoVaTen);
+        final bNamed = !isDefaultOfficerName(b.hoVaTen);
+        if (aNamed != bNamed) return aNamed ? -1 : 1;
+
+        if (a.isActivated != b.isActivated) return a.isActivated ? -1 : 1;
+
+        final upCmp = b.updatedAt.compareTo(a.updatedAt);
+        if (upCmp != 0) return upCmp;
+
+        return b.tongSoLanMo.compareTo(a.tongSoLanMo);
+      });
+    return sorted.first;
+  }
+
+  static UserUsageSummary selectPrimaryUser(
+    List<UserUsageSummary> group, {
+    String? preferredName,
+  }) {
+    final normPref = preferredName?.trim().toLowerCase() ?? '';
+    final hasPref = normPref.isNotEmpty && !isDefaultOfficerName(normPref);
+
+    final sorted = List<UserUsageSummary>.from(group)
+      ..sort((a, b) {
+        final aNamed = !isDefaultOfficerName(a.hoVaTen);
+        final bNamed = !isDefaultOfficerName(b.hoVaTen);
+        if (aNamed != bNamed) return aNamed ? -1 : 1;
+
+        if (hasPref) {
+          final aMatch = a.hoVaTen.trim().toLowerCase() == normPref;
+          final bMatch = b.hoVaTen.trim().toLowerCase() == normPref;
+          if (aMatch != bMatch) return aMatch ? -1 : 1;
+        }
+
+        final openCmp = b.tongSoLanMo.compareTo(a.tongSoLanMo);
+        if (openCmp != 0) return openCmp;
+
+        return b.lanCuoiHoatDong.compareTo(a.lanCuoiHoatDong);
+      });
+    return sorted.first;
+  }
+
+  /// Lọc bỏ các thiết bị và cán bộ bị trùng Mã cài đặt & Mã kích hoạt sau khi đã cấp quyền.
+  /// Trả về danh sách key cần xóa khỏi Firebase, đồng thời cập nhật [usersList] và [devicesList].
+  static ({List<String> duplicateDeviceKeys, List<String> duplicateUserKeys}) deduplicateBundleData(
+    List<UserUsageSummary> usersList,
+    List<InstalledDeviceItem> devicesList,
+  ) {
+    final duplicateDeviceKeys = <String>[];
+    final duplicateUserKeys = <String>[];
+
+    // 1. Nhóm thiết bị theo Mã cài đặt
+    final devicesByCode = <String, List<InstalledDeviceItem>>{};
+    for (final d in devicesList) {
+      if (_isValidCode(d.maCaiDat)) {
+        devicesByCode.putIfAbsent(_normalizeCode(d.maCaiDat), () => []).add(d);
+      }
+    }
+
+    final activatedCodeToName = <String, String>{};
+    final deviceKeysToRemove = <String>{};
+
+    devicesByCode.forEach((normCode, group) {
+      final hasActivated = group.any((d) => d.isActivated);
+      if (!hasActivated) return;
+
+      final winner = selectPrimaryDevice(group);
+      activatedCodeToName[normCode] = winner.hoVaTen;
+
+      if (group.length <= 1) return;
+      final winnerActKey = _normalizeCode(winner.maKichHoat);
+
+      for (final d in group) {
+        if (d.key == winner.key) continue;
+        if (_normalizeCode(d.maKichHoat) == winnerActKey) {
+          deviceKeysToRemove.add(d.key);
+          duplicateDeviceKeys.add(d.key);
+        }
+      }
+    });
+
+    if (deviceKeysToRemove.isNotEmpty) {
+      devicesList.removeWhere((d) => deviceKeysToRemove.contains(d.key));
+    }
+
+    // 2. Nhóm cán bộ theo Mã cài đặt và xóa bản ghi trùng (vd: "Cán bộ thực địa" thừa)
+    final usersByCode = <String, List<UserUsageSummary>>{};
+    for (final u in usersList) {
+      if (_isValidCode(u.maCaiDat)) {
+        usersByCode.putIfAbsent(_normalizeCode(u.maCaiDat), () => []).add(u);
+      }
+    }
+
+    final userKeysToRemove = <String>{};
+    usersByCode.forEach((normCode, group) {
+      if (group.length <= 1) return;
+      if (!activatedCodeToName.containsKey(normCode)) return;
+
+      final winner = selectPrimaryUser(group, preferredName: activatedCodeToName[normCode]);
+      for (final u in group) {
+        if (u.key == winner.key) continue;
+        userKeysToRemove.add(u.key);
+        duplicateUserKeys.add(u.key);
+      }
+    });
+
+    if (userKeysToRemove.isNotEmpty) {
+      usersList.removeWhere((u) => userKeysToRemove.contains(u.key));
+    }
+
+    return (
+      duplicateDeviceKeys: duplicateDeviceKeys,
+      duplicateUserKeys: duplicateUserKeys,
+    );
+  }
+
+  static String _removeKeysFromJsonMap(String jsonBody, Set<String> keysToRemove) {
+    try {
+      final decoded = jsonDecode(jsonBody);
+      if (decoded is Map) {
+        for (final k in keysToRemove) {
+          decoded.remove(k);
+        }
+        return jsonEncode(decoded);
+      }
+    } catch (_) {}
+    return jsonBody;
+  }
+
   /// Kích hoạt hoặc hủy kích hoạt / khóa thiết bị từ xa trên Firebase
-  static Future<bool> setDeviceActivation(String deviceKey, bool isActivated, {String? installCode}) async {
+  static Future<bool> setDeviceActivation(
+    String deviceKey,
+    bool isActivated, {
+    String? installCode,
+    String? activationKey,
+  }) async {
     try {
       final base = baseUrl;
       final encKey = Uri.encodeComponent(deviceKey);
@@ -456,9 +630,88 @@ class ManagerApiService {
         ).timeout(const Duration(seconds: 5)).catchError((_) => http.Response('', 500));
       }
 
+      // Nếu vừa cấp quyền kích hoạt: tìm và xóa các thiết bị / cán bộ trùng mã cài đặt & mã kích hoạt
+      if (res.statusCode == 200 && isActivated && installCode != null && _isValidCode(installCode)) {
+        await _cleanupDuplicatesForInstallCode(
+          keepDeviceKey: deviceKey,
+          installCode: installCode,
+          activationKey: activationKey,
+        );
+      }
+
       return res.statusCode == 200;
     } catch (_) {
       return false;
+    }
+  }
+
+  static Future<void> _cleanupDuplicatesForInstallCode({
+    required String keepDeviceKey,
+    required String installCode,
+    String? activationKey,
+  }) async {
+    try {
+      final base = baseUrl;
+      final normInstall = _normalizeCode(installCode);
+      final normAct = activationKey != null ? _normalizeCode(activationKey) : '';
+
+      final devRes = await _fetchFresh('$base/vdm_gis/thiet_bi_cai_dat.json');
+      String? keptDeviceName;
+      final dupDeviceKeys = <String>[];
+
+      if (devRes.statusCode == 200 && devRes.body.isNotEmpty && devRes.body != 'null') {
+        final raw = jsonDecode(devRes.body);
+        if (raw is Map) {
+          raw.forEach((k, v) {
+            if (v is Map) {
+              final item = InstalledDeviceItem.fromMap(k.toString(), Map<String, dynamic>.from(v));
+              if (item.key == keepDeviceKey) {
+                keptDeviceName = item.hoVaTen;
+                return;
+              }
+              final sameInstall = _normalizeCode(item.maCaiDat) == normInstall;
+              final sameAct = normAct.isEmpty || _normalizeCode(item.maKichHoat) == normAct;
+              if (sameInstall && sameAct) {
+                dupDeviceKeys.add(item.key);
+              }
+            }
+          });
+        }
+      }
+
+      final usrRes = await _fetchFresh('$base/vdm_gis/thong_tin_su_dung_app.json');
+      final dupUserKeys = <String>[];
+      if (usrRes.statusCode == 200 && usrRes.body.isNotEmpty && usrRes.body != 'null') {
+        final raw = jsonDecode(usrRes.body);
+        if (raw is Map) {
+          final matchedUsers = <UserUsageSummary>[];
+          raw.forEach((k, v) {
+            if (v is Map) {
+              final u = UserUsageSummary.fromFirebaseUserNode(k.toString(), Map<String, dynamic>.from(v));
+              if (_normalizeCode(u.maCaiDat) == normInstall) {
+                matchedUsers.add(u);
+              }
+            }
+          });
+          if (matchedUsers.length > 1) {
+            final winner = selectPrimaryUser(matchedUsers, preferredName: keptDeviceName);
+            for (final u in matchedUsers) {
+              if (u.key != winner.key) {
+                dupUserKeys.add(u.key);
+              }
+            }
+          }
+        }
+      }
+
+      if (dupDeviceKeys.isNotEmpty || dupUserKeys.isNotEmpty) {
+        await Future.wait([
+          ...dupDeviceKeys.map(deleteDevice),
+          ...dupUserKeys.map(deleteUser),
+        ]);
+      }
+    } catch (e) {
+      debugPrint('Lỗi dọn thiết bị trùng mã cài đặt: $e');
     }
   }
 
